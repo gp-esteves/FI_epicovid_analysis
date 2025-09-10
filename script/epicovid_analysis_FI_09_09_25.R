@@ -5,11 +5,12 @@
 ## For the sake of completion, the code includes some plots/tables/summaries
 ## not included in the paper.
 
-## Ensure you have installed the packages below for the code to run correctly.
-## Code built under R version 4.4.1
-
-## Also ensure you have begun the R session by opening the project file, and
+## Ensure you have begun the R session by opening the project file, and
 ## not the .R file. Otherwise, folder paths will not work as intended.
+
+## Ensure you have installed the packages below for the code to run correctly.
+## Code built under R version 4.5.0.
+## Package version and further details is available in the R_sessionInfo.txt file.
 
 ## packages
 
@@ -41,6 +42,48 @@ pval_to_jama <- function(p, includePequals = FALSE){ # prettify p values
   
   out
   
+}
+
+calculate_props <- function(by_var, var_name) { # function to calculate proportions
+  props <- svyby(
+    formula = ~ebia_class, 
+    by = ~by_var, 
+    design = epicovid_design,
+    FUN = svymean, 
+    method = "logit", 
+    vartype = "ci"    
+  ) 
+  
+  names(props) <- c(var_name, 'ebia_seg', 'ebia_inseg_leve', 'ebia_inseg_moderada', 'ebia_inseg_grave',
+                    'ebia_seg_low', 'ebia_inseg_leve_low', 'ebia_inseg_moderada_low', 'ebia_inseg_grave_low',
+                    'ebia_seg_high', 'ebia_inseg_leve_high', 'ebia_inseg_moderada_high', 'ebia_inseg_grave_high')
+  
+  props <- props |> pivot_longer(
+    cols = -var_name,
+    names_to = "name",
+    values_to = "value"
+  ) %>%
+    # Separate name into ebia_level and stat (mean, low, high)
+    mutate(
+      stat = case_when(
+        str_ends(name, "_low") ~ "conf.low",
+        str_ends(name, "_high") ~ "conf.high",
+        TRUE ~ "mean"
+      ),
+      ebia_level = name %>%
+        str_remove("_low$") %>%
+        str_remove("_high$")
+    ) %>%
+    select(var_name, ebia_level, stat, value) %>%
+    pivot_wider(
+      names_from = stat,
+      values_from = value
+    )
+  
+  props <- props |> mutate(ebia_level = fct_relevel(ebia_level, rev(c("ebia_seg", "ebia_inseg_leve",
+                                                                      "ebia_inseg_moderada", "ebia_inseg_grave"))))
+  
+  return(props)
 }
 
 ## themes for ggplot
@@ -92,7 +135,7 @@ state_lookup <- data.frame(
                    "SE","TO")
 )
 
-epicovid_dados <- read.csv('epicovid_banco.csv') 
+epicovid_dados <- read.csv('epicovid_dataset.csv') 
 
 epicovid_dados <- epicovid_dados |> # remove missing weights
   filter(!is.na(pesoamostral_cbnew))
@@ -203,7 +246,8 @@ epicovid_dados <- epicovid_dados |> # renaming and selecting vars
                                grau_mais_alto == "Ensino médio incompleto" ~ 1,
                              grau_mais_alto == "Ensino superior completo" | grau_mais_alto == "Ensino médio completo" ~ 0),
          ji = regiao_ji + renda_ji + n_pessoas_ji,
-         ji_educ = regiao_ji + renda_ji + n_pessoas_ji + educ_ji)
+         ji_educ = regiao_ji + renda_ji + n_pessoas_ji + educ_ji,
+         any_fi = ebia_score == 0, "none", "some")
 
 epicovid_dados <- epicovid_dados |> left_join(state_lookup, by = "estado1")
 
@@ -242,21 +286,139 @@ tbl1 <- tbl_svysummary(
               renda_sm_cat, trabalho, n_pessoas_cat, grau_mais_alto)
 ) |> add_overall()
 
-svy_cross_tab <- function(var, design, outcome = "ebia_class") { # function to calculate table 1
-  formula <- as.formula(paste("~", var, "+", outcome))
+# For Table 1 with CIs
+
+n_pessoas_props <- calculate_props(by_var=epicovid_design$variables$n_pessoas_cat, var_name='n_pessoas_cat') |> rename(var = n_pessoas_cat)
+regiao_props <- calculate_props(by_var=epicovid_design$variables$macroregiao, var_name='macroregiao') |> rename(var = macroregiao)
+renda_props <- calculate_props(by_var=epicovid_design$variables$renda_sm_cat, var_name='renda_sm_cat') |> 
+  mutate(conf.low = if_else(conf.low < 0, 0, conf.low)) |> rename(var = renda_sm_cat)
+
+sex_props <- calculate_props(by_var=epicovid_design$variables$sexo, var_name='sexo') |> rename(var = sexo)
+age_props <- calculate_props(by_var=epicovid_design$variables$idade_cat, var_name='idade_cat') |> rename(var = idade_cat)
+race_props <- calculate_props(by_var=epicovid_design$variables$raca_cor, var_name='raca_cor') |> rename(var = raca_cor)
+work_props <- calculate_props(by_var=epicovid_design$variables$trabalho, var_name='trabalho') |> rename(var = trabalho)
+educ_props <- calculate_props(by_var=epicovid_design$variables$grau_mais_alto, var_name='grau_mais_alto') |> rename(var = grau_mais_alto)
+
+all_props <- reduce(list(regiao_props, sex_props, age_props, race_props, renda_props, work_props, n_pessoas_props,
+                         educ_props), bind_rows) |> 
+  mutate(effect = paste0(format(round(mean*100, digits=1), nsmall=1),
+                         "% (",
+                         format(round(conf.low*100, digits=1), nsmall=1), "; ",
+                         format(round(conf.high*100, digits=1), nsmall=1), # Formatando o texto do efeito + 95%CI
+                         ")")) |> 
+  select(var, ebia_level, effect) |> 
+  pivot_wider(names_from=ebia_level, values_from=effect)
+
+# writexl::write_xlsx(all_props, "figuras/table1_atualizado_ci.xlsx")
+
+# proportion of individuals with any level of FI
+
+props_any <- svymean(
+  ~any_fi, 
+  design = epicovid_design
+) 
+
+confint(props_any)
+
+## EBIA replies per questions
+
+vars <- paste0("i", 9:16)
+
+t_res_renda <- map_dfr(vars, function(var) {
+  fmla <- as.formula(paste0("~", var))
   
-  # Create the weighted table
-  tab <- svytable(formula, design = design)
+  res <- svyby(
+    formula = fmla,
+    by = ~renda_sm_cat,
+    design = epicovid_design,
+    FUN = svyciprop,
+    method = "logit",
+    vartype = "ci"
+  ) 
   
-  # Calculate row-wise percentages
-  prop_df <- as.data.frame(prop.table(tab, margin = 1) * 100)
+  names(res) <- c("predictor", "prop", "conf.low", "conf.high")
   
-  # Pivot to wide format
-  prop_df %>%
-    pivot_wider(names_from = !!sym(outcome), values_from = Freq) %>%
-    rename(level = !!sym(var)) %>%
-    mutate(variable = var, .before = 1)
-}
+  res <- res |> 
+    mutate(effect = paste0(format(round(prop * 100, digits=1), nsmall=1),
+                           " (",
+                           format(round(conf.low * 100, digits=1), nsmall=1), "; ",
+                           format(round(conf.high * 100, digits=1), nsmall=1), # Formatando o texto do efeito + 95%CI
+                           ")")) |> 
+    select(predictor, effect) 
+  
+  res$variable <- var
+  
+  res <- res |> 
+    pivot_wider(names_from = predictor, values_from=effect)
+  
+  res
+})
+
+t_res_regiao <- map_dfr(vars, function(var) {
+  fmla <- as.formula(paste0("~", var))
+  
+  res <- svyby(
+    formula = fmla,
+    by = ~macroregiao,
+    design = epicovid_design,
+    FUN = svyciprop,
+    method = "logit",
+    vartype = "ci"
+  ) 
+  
+  names(res) <- c("predictor", "prop", "conf.low", "conf.high")
+  
+  res <- res |> 
+    mutate(effect = paste0(format(round(prop * 100, digits=1), nsmall=1),
+                           " (",
+                           format(round(conf.low * 100, digits=1), nsmall=1), "; ",
+                           format(round(conf.high * 100, digits=1), nsmall=1), # Formatando o texto do efeito + 95%CI
+                           ")")) |> 
+    select(predictor, effect) 
+  
+  res$variable <- var
+  
+  res <- res |> 
+    pivot_wider(names_from = predictor, values_from=effect)
+  
+  res
+})
+
+t_res_pessoas <- map_dfr(vars, function(var) {
+  fmla <- as.formula(paste0("~", var))
+  
+  res <- svyby(
+    formula = fmla,
+    by = ~n_pessoas_cat,
+    design = epicovid_design,
+    FUN = svyciprop,
+    method = "logit",
+    vartype = "ci"
+  ) 
+  
+  names(res) <- c("predictor", "prop", "conf.low", "conf.high")
+  
+  res <- res |> 
+    mutate(effect = paste0(format(round(prop * 100, digits=1), nsmall=1),
+                           " (",
+                           format(round(conf.low * 100, digits=1), nsmall=1), "; ",
+                           format(round(conf.high * 100, digits=1), nsmall=1), # Formatando o texto do efeito + 95%CI
+                           ")")) |> 
+    select(predictor, effect) 
+  
+  res$variable <- var
+  
+  res <- res |> 
+    pivot_wider(names_from = predictor, values_from=effect)
+  
+  res
+})
+
+# writexl::write_xlsx(t_res_renda, "figuras/table_renda.xlsx")
+# writexl::write_xlsx(t_res_regiao, "figuras/table_macrorregiao.xlsx")
+# writexl::write_xlsx(t_res_pessoas, "figuras/table_pessoas_domicilio.xlsx")
+
+## checking missing data
 
 vars_of_interest <- c(
   "macroregiao", 
@@ -269,14 +431,6 @@ vars_of_interest <- c(
   "grau_mais_alto"
 )
 
-full_table <- map_dfr(vars_of_interest, svy_cross_tab, design = epicovid_design) 
-
-full_table <- full_table |> mutate(across(3:6, .f = ~ paste0(round(.x, 1), "%")))
-
-#writexl::write_xlsx(full_table, "figuras/tabela1_adaptada.xlsx") # Table 1
-
-## checking missing data
-
 epi_skim <- skimr::skim(epicovid_design$variables |> select(all_of(c(vars_of_interest, 'ebia_class'))))
 
 # macroreg -> 0 missings
@@ -287,54 +441,11 @@ epi_skim <- skimr::skim(epicovid_design$variables |> select(all_of(c(vars_of_int
 
 epicovid_design <- update(epicovid_design, ebia_class = as.factor(ebia_class))
 
-calculate_props <- function(by_var, var_name) { # function to calculate proportions
-  props <- svyby(
-    formula = ~ebia_class, 
-    by = ~by_var, 
-    design = epicovid_design,
-    FUN = svymean, 
-    method = "logit", 
-    vartype = "ci"    
-  ) 
-  
-  names(props) <- c(var_name, 'ebia_seg', 'ebia_inseg_leve', 'ebia_inseg_moderada', 'ebia_inseg_grave',
-                    'ebia_seg_low', 'ebia_inseg_leve_low', 'ebia_inseg_moderada_low', 'ebia_inseg_grave_low',
-                    'ebia_seg_high', 'ebia_inseg_leve_high', 'ebia_inseg_moderada_high', 'ebia_inseg_grave_high')
-  
-  props <- props |> pivot_longer(
-    cols = -var_name,
-    names_to = "name",
-    values_to = "value"
-  ) %>%
-    # Separate name into ebia_level and stat (mean, low, high)
-    mutate(
-      stat = case_when(
-        str_ends(name, "_low") ~ "conf.low",
-        str_ends(name, "_high") ~ "conf.high",
-        TRUE ~ "mean"
-      ),
-      ebia_level = name %>%
-        str_remove("_low$") %>%
-        str_remove("_high$")
-    ) %>%
-    select(var_name, ebia_level, stat, value) %>%
-    pivot_wider(
-      names_from = stat,
-      values_from = value
-    )
-  
-  props <- props |> mutate(ebia_level = fct_relevel(ebia_level, rev(c("ebia_seg", "ebia_inseg_leve",
-                                                    "ebia_inseg_moderada", "ebia_inseg_grave"))))
-  
-  return(props)
-}
-
 epicovid_design <- update(epicovid_design, 
                           ebia_class = ordered(ebia_class, levels=c("Segurança alimentar",
                                                                     "Insegurança alimentar leve",
                                                                     "Insegurança alimentar moderada",
                                                                     "Insegurança alimentar grave")))
-
 
 ## analysis by each variable
 
@@ -447,32 +558,7 @@ plot_n_pessoas <- ggplot(n_pessoas_props, aes(y=ebia_level, x=mean, xmin=conf.lo
 (plot_regiao / plot_renda / plot_n_pessoas) +
   plot_annotation(tag_levels = "A")
 
-# ggsave("figuras/fig1_barplots.png", units="in", dpi=600, height=10.5, width=6)
-
-# For Table 1 with CIs
-
-n_pessoas_props <- calculate_props(by_var=epicovid_design$variables$n_pessoas_cat, var_name='n_pessoas_cat') |> rename(var = n_pessoas_cat)
-regiao_props <- calculate_props(by_var=epicovid_design$variables$macroregiao, var_name='macroregiao') |> rename(var = macroregiao)
-renda_props <- calculate_props(by_var=epicovid_design$variables$renda_sm_cat, var_name='renda_sm_cat') |> 
-  mutate(conf.low = if_else(conf.low < 0, 0, conf.low)) |> rename(var = renda_sm_cat)
-
-sex_props <- calculate_props(by_var=epicovid_design$variables$sexo, var_name='sexo') |> rename(var = sexo)
-age_props <- calculate_props(by_var=epicovid_design$variables$idade_cat, var_name='idade_cat') |> rename(var = idade_cat)
-race_props <- calculate_props(by_var=epicovid_design$variables$raca_cor, var_name='raca_cor') |> rename(var = raca_cor)
-work_props <- calculate_props(by_var=epicovid_design$variables$trabalho, var_name='trabalho') |> rename(var = trabalho)
-educ_props <- calculate_props(by_var=epicovid_design$variables$grau_mais_alto, var_name='grau_mais_alto') |> rename(var = grau_mais_alto)
-
-all_props <- reduce(list(regiao_props, sex_props, age_props, race_props, renda_props, work_props, n_pessoas_props,
-                         educ_props), bind_rows) |> 
-  mutate(effect = paste0(format(round(mean*100, digits=1), nsmall=1),
-                         "% (",
-                         format(round(conf.low*100, digits=1), nsmall=1), "; ",
-                         format(round(conf.high*100, digits=1), nsmall=1), # Formatando o texto do efeito + 95%CI
-                         ")")) |> 
-  select(var, ebia_level, effect) |> 
-  pivot_wider(names_from=ebia_level, values_from=effect)
-
-# writexl::write_xlsx(all_props, "figuras/table1_atualizado_ci.xlsx")
+#ggsave("figuras/fig1_barplots.png", units="in", dpi=600, height=10.5, width=6)
 
 ## map plot
 
@@ -955,104 +1041,6 @@ plot(s,
      xlab = "logit",
      main = "Proportional odds check",
      xlim = range(s[, c("Y>=2","Y>=3","Y>=4")]))
-
-## EBIA replies per questions
-
-vars <- paste0("i", 9:16)
-
-t_res_renda <- map_dfr(vars, function(var) {
-  fmla <- as.formula(paste0("~", var))
-  
-  res <- svyby(
-    formula = fmla,
-    by = ~renda_sm_cat,
-    design = epicovid_design,
-    FUN = svyciprop,
-    method = "logit",
-    vartype = "ci"
-  ) 
-  
-  names(res) <- c("predictor", "prop", "conf.low", "conf.high")
-  
-  res <- res |> 
-    mutate(effect = paste0(format(round(prop * 100, digits=1), nsmall=1),
-                           " (",
-                           format(round(conf.low * 100, digits=1), nsmall=1), "; ",
-                           format(round(conf.high * 100, digits=1), nsmall=1), # Formatando o texto do efeito + 95%CI
-                           ")")) |> 
-    select(predictor, effect) 
-  
-  res$variable <- var
-  
-  res <- res |> 
-    pivot_wider(names_from = predictor, values_from=effect)
-  
-  res
-})
-
-t_res_regiao <- map_dfr(vars, function(var) {
-  fmla <- as.formula(paste0("~", var))
-  
-  res <- svyby(
-    formula = fmla,
-    by = ~macroregiao,
-    design = epicovid_design,
-    FUN = svyciprop,
-    method = "logit",
-    vartype = "ci"
-  ) 
-  
-  names(res) <- c("predictor", "prop", "conf.low", "conf.high")
-  
-  res <- res |> 
-    mutate(effect = paste0(format(round(prop * 100, digits=1), nsmall=1),
-                           " (",
-                           format(round(conf.low * 100, digits=1), nsmall=1), "; ",
-                           format(round(conf.high * 100, digits=1), nsmall=1), # Formatando o texto do efeito + 95%CI
-                           ")")) |> 
-    select(predictor, effect) 
-  
-  res$variable <- var
-  
-  res <- res |> 
-    pivot_wider(names_from = predictor, values_from=effect)
-  
-  res
-})
-
-t_res_pessoas <- map_dfr(vars, function(var) {
-  fmla <- as.formula(paste0("~", var))
-  
-  res <- svyby(
-    formula = fmla,
-    by = ~n_pessoas_cat,
-    design = epicovid_design,
-    FUN = svyciprop,
-    method = "logit",
-    vartype = "ci"
-  ) 
-  
-  names(res) <- c("predictor", "prop", "conf.low", "conf.high")
-  
-  res <- res |> 
-    mutate(effect = paste0(format(round(prop * 100, digits=1), nsmall=1),
-                           " (",
-                           format(round(conf.low * 100, digits=1), nsmall=1), "; ",
-                           format(round(conf.high * 100, digits=1), nsmall=1), # Formatando o texto do efeito + 95%CI
-                           ")")) |> 
-    select(predictor, effect) 
-  
-  res$variable <- var
-  
-  res <- res |> 
-    pivot_wider(names_from = predictor, values_from=effect)
-  
-  res
-})
-
-# writexl::write_xlsx(t_res_renda, "figuras/table_renda.xlsx")
-# writexl::write_xlsx(t_res_regiao, "figuras/table_macrorregiao.xlsx")
-# writexl::write_xlsx(t_res_pessoas, "figuras/table_pessoas_domicilio.xlsx")
 
 # further intersec analysis
 # prevalences across combinations of variables
